@@ -1,4 +1,4 @@
-use super::{CONVERGENCE_EPOCH_SECS, SEC_PER_DAY, UnderworldCycle, progress_bar};
+use super::{CONVERGENCE_EPOCH_SECS, SEC_PER_DAY, UnderworldCycle, format_duration, progress_bar};
 use ratzilla::ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Rect},
@@ -75,6 +75,25 @@ fn underworld_parts(name: &str) -> Option<(&str, &str)> {
 
 fn cycle_name(name: &str) -> &str {
     underworld_parts(name).map_or(name, |(prefix, _)| prefix)
+}
+
+fn compact_duration(secs: f64) -> String {
+    let duration = format_duration(secs);
+    for (suffix, unit) in [
+        (" Billion Years", "B yr"),
+        (" Million Years", "M yr"),
+        (" Thousand Years", "k yr"),
+        (" Years", " yr"),
+        (" Days", " d"),
+        (" Hours", " h"),
+        (" Minutes", " min"),
+        (" Seconds", " s"),
+    ] {
+        if let Some(value) = duration.strip_suffix(suffix) {
+            return format!("{value}{unit}");
+        }
+    }
+    duration
 }
 
 #[derive(Default)]
@@ -370,8 +389,36 @@ fn render_timeline(
         .max()
         .unwrap_or(0)
         .max("Underworlds".len());
-    let show_bar =
-        usize::from(area.width) >= 4 + 3 + 7 + 1 + percent_width + 2 + name_width + 9 + 11;
+    let cycle_width = cycles
+        .iter()
+        .map(|cycle| compact_duration(cycle.total_duration_secs).len())
+        .max()
+        .unwrap_or(0)
+        .max("Cycle length".len());
+    let phase_width = cycles
+        .iter()
+        .map(|cycle| compact_duration(cycle.heaven_duration_secs).len())
+        .max()
+        .unwrap_or(0)
+        .max("Phase length".len());
+    let base_width = 3 + name_width + 1 + 3 + 2 + 1 + 2 + 1 + 2 + percent_width;
+    let lengths_width = 2 + cycle_width + 2 + phase_width;
+    let show_lengths = usize::from(area.width) >= base_width + lengths_width;
+    let used_width = base_width + if show_lengths { lengths_width } else { 0 };
+    let show_polarity = area.width >= 48 && usize::from(area.width) >= used_width + 9;
+    let show_bar = usize::from(area.width) >= used_width + if show_polarity { 9 } else { 0 } + 9;
+    let column_heading = if show_lengths {
+        format!(
+            "   {:<name_width$} {:width$}  {:<cycle_width$}  {:<phase_width$}",
+            "Underworlds",
+            "",
+            "Cycle length",
+            "Phase length",
+            width = base_width - 3 - name_width - 1
+        )
+    } else {
+        "   Underworlds".to_string()
+    };
     let mut rendered_rows = Vec::new();
     for (index, cycle) in cycles.iter().rev().skip(scroll.offset).enumerate() {
         let y = index as u16;
@@ -403,15 +450,20 @@ fn render_timeline(
                 format!("{phase:<3}  {day_night}  {phase_symbol}  {percent:>percent_width$}"),
                 Style::default().fg(color),
             ),
-            Span::styled(
-                if row.width >= 48 {
-                    format!("  {direction} {:+.2}", state.polarity)
-                } else {
-                    String::new()
-                },
-                Style::default().fg(color),
-            ),
         ];
+        if show_lengths {
+            spans.push(Span::raw(format!(
+                "  {:<cycle_width$}  {:<phase_width$}",
+                compact_duration(cycle.total_duration_secs),
+                compact_duration(cycle.heaven_duration_secs)
+            )));
+        }
+        if show_polarity {
+            spans.push(Span::styled(
+                format!("  {direction} {:+.2}", state.polarity),
+                Style::default().fg(color),
+            ));
+        }
         if show_bar {
             spans.push(Span::styled(
                 format!("  {}", progress_bar(state.heaven_progress_pct, 7)),
@@ -425,7 +477,7 @@ fn render_timeline(
         .iter()
         .map(Line::width)
         .chain(std::iter::once(heading.width()))
-        .chain(std::iter::once("   Underworlds".len()))
+        .chain(std::iter::once(column_heading.len()))
         .max()
         .unwrap_or(0)
         .min(area.width as usize) as u16;
@@ -461,7 +513,7 @@ fn render_timeline(
         heading_area,
     );
     frame.render_widget(
-        Paragraph::new("   Underworlds").style(Style::default().fg(MUTED)),
+        Paragraph::new(column_heading).style(Style::default().fg(MUTED)),
         column_header,
     );
     for (index, line) in rendered_rows.into_iter().enumerate() {
@@ -674,12 +726,50 @@ mod tests {
             assert!(second.trim_start().starts_with("09 Universal"));
             assert_eq!(first.find("08 "), second.find("09 "));
             assert_eq!(first.find("1st "), second.find("1st "));
-            if width >= 48 {
+            if width >= 100 {
                 let direction = |line: &str| line.chars().position(|ch| ch == '▲' || ch == '▼');
                 assert!(direction(first).is_some());
                 assert_eq!(direction(first), direction(second));
             }
         }
+    }
+
+    #[test]
+    fn cycles_show_aligned_cycle_and_phase_lengths_when_they_fit() {
+        for width in [60, 100] {
+            let screen = screen(width, 26, &mut TimelineScroll::default(), Tab::Cycles);
+            let heading = screen
+                .lines()
+                .find(|line| line.contains("Cycle length"))
+                .unwrap();
+            let hyper = screen.lines().find(|line| line.contains("Hyper")).unwrap();
+            let millisecond = screen
+                .lines()
+                .find(|line| line.contains("Millisecond"))
+                .unwrap();
+            let cellular = screen
+                .lines()
+                .find(|line| line.contains("Cellular"))
+                .unwrap();
+            let position =
+                |line: &str, text: &str| line[..line.find(text).unwrap()].chars().count();
+            assert_eq!(
+                position(heading, "Cycle length"),
+                position(hyper, "13.00 d")
+            );
+            assert_eq!(position(heading, "Phase length"), position(hyper, "1.00 d"));
+            assert_eq!(position(hyper, "13.00 d"), position(millisecond, "7.020 s"));
+            assert_eq!(
+                position(hyper, "1.00 d"),
+                position(millisecond, "540.000 ms")
+            );
+            assert!(cellular.contains("16.40B yr"));
+            assert!(cellular.contains("1.26B yr"));
+        }
+
+        let narrow = screen(36, 26, &mut TimelineScroll::default(), Tab::Cycles);
+        assert!(!narrow.contains("Cycle length"));
+        assert!(narrow.contains("1st  ☀  𝋡"));
     }
 
     #[test]
